@@ -1,0 +1,389 @@
+package fr.exemple.courses
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.*
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var pal: Palette
+    private val handler = Handler(Looper.getMainLooper())
+    private var filter = -1
+    private val tiles = TileAdapter()
+    private lateinit var bigCount: TextView
+    private lateinit var subCount: TextView
+    private lateinit var barBox: LinearLayout
+    private lateinit var chips: LinearLayout
+    private lateinit var suggBox: LinearLayout
+    private lateinit var input: EditText
+    private var online: List<Food> = emptyList()
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, r: Int) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(r).toFloat()
+    }
+
+    private fun tv(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+        this.text = text; textSize = size; setTextColor(color)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Store.init(this)
+        pal = paletteFor(this, Store.pref("theme", THEMES[0]))
+        window.statusBarColor = pal.bg
+        window.navigationBarColor = pal.bg
+        if (Build.VERSION.SDK_INT >= 26) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel("courses", "Ajouts de courses", NotificationManager.IMPORTANCE_DEFAULT))
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        buildUi()
+        refresh()
+        Updater.check(this)
+        syncNow()
+    }
+
+    private val poll = object : Runnable {
+        override fun run() { syncNow(); handler.postDelayed(this, 20000) }
+    }
+
+    override fun onResume() { super.onResume(); handler.postDelayed(poll, 20000) }
+    override fun onPause() { super.onPause(); handler.removeCallbacks(poll) }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(pal.bg)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(tv("Courses", 30f, pal.text, true))
+        val date = SimpleDateFormat("EEEE d MMMM", Locale.FRANCE).format(Date())
+        col.addView(tv(date.replaceFirstChar { it.uppercase() }, 14f, pal.sub))
+        head.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val gear = tv("⚙", 22f, pal.onAccent).apply {
+            gravity = Gravity.CENTER; background = rounded(pal.accent, 24)
+            setOnClickListener { settings() }
+        }
+        head.addView(gear, LinearLayout.LayoutParams(dp(46), dp(46)))
+        root.addView(head, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(pal.g1, pal.g2)).apply { cornerRadius = dp(28).toFloat() }
+            setPadding(dp(20), dp(14), dp(20), dp(16))
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bigCount = tv("0", 48f, pal.head, true)
+        subCount = tv("", 14f, pal.head)
+        row.addView(bigCount)
+        val lab = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0) }
+        lab.addView(tv("à acheter", 18f, pal.head, true)); lab.addView(subCount)
+        row.addView(lab)
+        card.addView(row)
+        barBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; background = rounded(0x55FFFFFF, 6) }
+        card.addView(barBox, LinearLayout.LayoutParams(MATCH_PARENT, dp(10)).apply { topMargin = dp(8) })
+        root.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
+
+        val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        hs.addView(chips)
+        root.addView(hs, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+
+        val rv = RecyclerView(this).apply {
+            layoutManager = GridLayoutManager(this@MainActivity, 2)
+            adapter = tiles
+            clipToPadding = false
+        }
+        root.addView(rv, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(6) })
+
+        suggBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(pal.card, 20)
+            visibility = View.GONE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        root.addView(suggBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        input = EditText(this).apply {
+            hint = "Ajouter un article…"; setHintTextColor(pal.sub); setTextColor(pal.text)
+            isSingleLine = true; background = rounded(pal.card, 28)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) { onTyping(s?.toString() ?: "") }
+        })
+        input.setOnEditorActionListener { _, _, _ -> addFromInput(); true }
+        val add = tv("+ Ajouter", 15f, pal.onAccent, true).apply {
+            gravity = Gravity.CENTER; background = rounded(pal.accent, 26)
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            setOnClickListener { addFromInput() }
+        }
+        bar.addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        bar.addView(add, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
+        root.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        setContentView(root)
+    }
+
+    private fun refresh() {
+        val all = Store.visible()
+        val left = all.count { !it.done }
+        bigCount.text = left.toString()
+        subCount.text = "sur " + all.size + " article" + (if (all.size > 1) "s" else "")
+        barBox.removeAllViews()
+        val ratio = if (all.isEmpty()) 0f else (all.size - left).toFloat() / all.size
+        val fill = View(this).apply { background = rounded(pal.head, 6) }
+        barBox.addView(fill, LinearLayout.LayoutParams(0, MATCH_PARENT, ratio))
+        barBox.addView(View(this), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f - ratio))
+        chips.removeAllViews()
+        val names = listOf("Tout") + RAYONS
+        names.forEachIndexed { i, n ->
+            val sel = (i - 1) == filter
+            val t = tv(n, 14f, if (sel) pal.onAccent else pal.text, true).apply {
+                background = rounded(if (sel) pal.accent else pal.card, 22)
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+                setOnClickListener { filter = i - 1; refresh() }
+            }
+            chips.addView(t, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(6) })
+        }
+        tiles.data = all.filter { filter < 0 || it.rayon == filter }
+        tiles.notifyDataSetChanged()
+    }
+
+    inner class TileAdapter : RecyclerView.Adapter<TileAdapter.VH>() {
+        var data: List<Item> = emptyList()
+
+        inner class VH(val box: LinearLayout, val label: TextView, val badge: TextView,
+                       val name: TextView, val info: TextView) : RecyclerView.ViewHolder(box)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(5), dp(5), dp(5), dp(5)) }
+            }
+            val top = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            val label = tv("", 11f, 0, true)
+            val badge = tv("", 16f, 0, true)
+            top.addView(label, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            top.addView(badge)
+            val name = tv("", 20f, 0, true).apply { setPadding(0, dp(10), 0, 0) }
+            val info = tv("", 12f, 0)
+            box.addView(top); box.addView(name); box.addView(info)
+            return VH(box, label, badge, name, info)
+        }
+
+        override fun getItemCount() = data.size
+
+        override fun onBindViewHolder(h: VH, pos: Int) {
+            val it = data[pos]
+            h.box.background = rounded(pal.tileBg(it.rayon, it.done), 26)
+            h.label.text = RAYONS[it.rayon].uppercase()
+            h.label.setTextColor(pal.label(it.rayon, it.done))
+            h.badge.text = if (it.done) "✓" else "○"
+            h.badge.setTextColor(pal.label(it.rayon, it.done))
+            h.name.text = if (it.qty > 1) it.name + "  ×" + it.qty else it.name
+            h.name.setTextColor(pal.nameColor(it.done))
+            h.name.paintFlags = if (it.done) h.name.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
+                                else h.name.paintFlags and Paint.STRIKE_THRU_TEXT_FLAG.inv()
+            val k = Foods.match(it.name)?.kcal
+            h.info.text = if (k != null) "≈ $k kcal / 100 g" else ""
+            h.info.setTextColor(pal.label(it.rayon, it.done))
+            h.box.setOnClickListener { _ ->
+                Store.update(it.id) { x -> x.done = !x.done }; refresh(); syncNow()
+            }
+            h.box.setOnLongClickListener { _ -> itemMenu(it); true }
+        }
+    }
+
+    private fun onTyping(text: String) {
+        handler.removeCallbacks(onlineRunnable)
+        val local = Foods.search(text)
+        if (text.isBlank()) { showSuggestions(emptyList()); return }
+        showSuggestions(local)
+        if (local.isEmpty() && text.trim().length >= 3) handler.postDelayed(onlineRunnable, 800)
+    }
+
+    private val onlineRunnable = Runnable {
+        val q = input.text.toString().trim()
+        Thread {
+            val res = mutableListOf<Food>()
+            try {
+                val u = "https://world.openfoodfacts.org/cgi/search.pl?search_terms=" + URLEncoder.encode(q, "UTF-8") +
+                    "&search_simple=1&action=process&json=1&page_size=6&fields=product_name,nutriments"
+                val c = URL(u).openConnection() as HttpURLConnection
+                c.setRequestProperty("User-Agent", "Caddie/1.0 (Android)")
+                c.connectTimeout = 6000; c.readTimeout = 6000
+                val arr = JSONObject(c.inputStream.bufferedReader().readText()).getJSONArray("products")
+                for (i in 0 until arr.length()) {
+                    val p = arr.getJSONObject(i)
+                    val n = p.optString("product_name")
+                    if (n.isBlank()) continue
+                    val k = p.optJSONObject("nutriments")?.optDouble("energy-kcal_100g", Double.NaN)
+                    res.add(Food(n, if (k == null || k.isNaN()) null else k.toInt(), 7))
+                }
+            } catch (e: Exception) { }
+            runOnUiThread { if (input.text.toString().trim() == q) showSuggestions(res) }
+        }.start()
+    }
+
+    private fun showSuggestions(list: List<Food>) {
+        suggBox.removeAllViews()
+        if (list.isEmpty()) { suggBox.visibility = View.GONE; return }
+        suggBox.visibility = View.VISIBLE
+        list.forEach { f ->
+            val k = if (f.kcal != null) "   ·   ${f.kcal} kcal/100 g" else ""
+            val t = tv(f.name + k, 16f, pal.text).apply {
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                setOnClickListener { addItem(f.name, f.rayon); input.setText("") }
+            }
+            suggBox.addView(t)
+        }
+    }
+
+    private fun addFromInput() {
+        val t = input.text.toString().trim()
+        if (t.isEmpty()) return
+        val f = Foods.match(t)
+        addItem(f?.name ?: t.replaceFirstChar { it.uppercase() }, f?.rayon ?: 7)
+        input.setText("")
+    }
+
+    private fun addItem(name: String, rayon: Int) {
+        Store.add(name, rayon)
+        notifyAdded("Ajouté : $name")
+        refresh(); syncNow()
+    }
+
+    private fun notifyAdded(msg: String) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        val n = NotificationCompat.Builder(this, "courses")
+            .setSmallIcon(android.R.drawable.ic_input_add)
+            .setContentTitle("Caddie").setContentText(msg).setAutoCancel(true).build()
+        NotificationManagerCompat.from(this).notify(System.currentTimeMillis().toInt(), n)
+    }
+
+    private fun syncNow() {
+        if (!Sync.enabled()) return
+        Thread {
+            val added = Sync.run()
+            runOnUiThread {
+                if (added != null && !isFinishing) {
+                    added.forEach { notifyAdded("Ajouté depuis un autre téléphone : $it") }
+                    refresh()
+                }
+            }
+        }.start()
+    }
+
+    private fun itemMenu(it: Item) {
+        val opts = arrayOf("Quantité +", "Quantité −", "Changer de rayon", "Prix chez Aldi",
+            "Prix chez E.Leclerc", "Prix chez Intermarché", "Supprimer")
+        AlertDialog.Builder(this).setTitle(it.name).setItems(opts) { _, w ->
+            when (w) {
+                0 -> Store.update(it.id) { x -> x.qty += 1 }
+                1 -> Store.update(it.id) { x -> if (x.qty > 1) x.qty -= 1 }
+                2 -> { rayonDialog(it); return@setItems }
+                3 -> { price(it.name, "aldi.fr"); return@setItems }
+                4 -> { price(it.name, "e.leclerc"); return@setItems }
+                5 -> { price(it.name, "intermarche.com"); return@setItems }
+                6 -> Store.update(it.id) { x -> x.deleted = true }
+            }
+            refresh(); syncNow()
+        }.show()
+    }
+
+    private fun rayonDialog(it: Item) {
+        AlertDialog.Builder(this).setTitle("Rayon").setItems(RAYONS.toTypedArray()) { _, w ->
+            Store.update(it.id) { x -> x.rayon = w }; refresh(); syncNow()
+        }.show()
+    }
+
+    private fun price(name: String, site: String) {
+        val q = URLEncoder.encode("$name prix site:$site", "UTF-8")
+        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$q")))
+    }
+
+    private fun settings() {
+        val v = packageManager.getPackageInfo(packageName, 0).versionName
+        val opts = arrayOf("Thème : " + Store.pref("theme", THEMES[0]), "Synchronisation entre téléphones",
+            "Supprimer les articles cochés", "Rechercher une mise à jour", "Caddie v$v")
+        AlertDialog.Builder(this).setTitle("Réglages").setItems(opts) { _, w ->
+            when (w) {
+                0 -> themeDialog()
+                1 -> syncDialog()
+                2 -> { Store.clearDone(); refresh(); syncNow() }
+                3 -> Updater.check(this, true)
+            }
+        }.show()
+    }
+
+    private fun themeDialog() {
+        AlertDialog.Builder(this).setTitle("Thème").setItems(THEMES.toTypedArray()) { _, w ->
+            Store.setPref("theme", THEMES[w]); recreate()
+        }.show()
+    }
+
+    private fun syncDialog() {
+        val state = if (Sync.enabled()) "Active : tes téléphones partagent la même liste via GitHub."
+                    else "Non configurée : relance publier.bat sur le PC pour l'activer."
+        AlertDialog.Builder(this).setTitle("Synchronisation").setMessage(state)
+            .setPositiveButton("Synchroniser maintenant") { _, _ -> syncNow() }
+            .setNegativeButton("Fermer", null).show()
+    }
+
+    private fun editPref(title: String, key: String) {
+        val e = EditText(this).apply { setText(Store.pref(key)); isSingleLine = true }
+        AlertDialog.Builder(this).setTitle(title).setView(e)
+            .setPositiveButton("OK") { _, _ ->
+                Store.setPref(key, e.text.toString().trim().removePrefix("Code Caddie : "))
+                syncNow()
+            }.setNegativeButton("Annuler", null).show()
+    }
+}
