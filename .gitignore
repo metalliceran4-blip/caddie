@@ -1,0 +1,8 @@
+build/
+.gradle/
+local.properties
+*.iml
+.idea/
+apk/
+journal.log
+caddie-qr*.png

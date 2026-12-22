@@ -1,0 +1,53 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Clé de signature stable
+        run: |
+          if [ ! -f app/caddie.jks ]; then
+            keytool -genkeypair -keystore app/caddie.jks -storepass caddie123 -keypass caddie123 \
+              -alias caddie -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Caddie"
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add app/caddie.jks
+            git commit -m "Ajout de la clé de signature [skip ci]"
+            git push
+          fi
+      - name: Calcul de la version
+        run: echo "VERSION=$(tr -d '\r\n ' < version.txt).${{ github.run_number }}" >> $GITHUB_ENV
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - name: Renommer l'APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk caddie-${{ env.VERSION }}.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caddie-${{ env.VERSION }}
+          path: caddie-${{ env.VERSION }}.apk
+      - name: Publier la release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: Caddie v${{ env.VERSION }}
+          generate_release_notes: true
+          body: ${{ github.event.head_commit.message }}
+          files: caddie-${{ env.VERSION }}.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
